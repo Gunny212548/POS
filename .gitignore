@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
