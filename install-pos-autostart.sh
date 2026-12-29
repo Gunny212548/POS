@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# Installs Restaurant POS Hub as a systemd service on Ubuntu/Linux so it starts
-# automatically at boot with offline LAN HTTPS (:24443 + :24080 HTTP redirect)
-# and hourly SQLite backups.
+# All-in-one Ubuntu/Linux installer for Restaurant POS Hub:
+# - Installs Node.js 24 LTS automatically on Ubuntu/Debian if missing or older than v24
+# - Installs npm dependencies and builds the POS web app (@pos/pos)
+# - Generates offline LAN Root CA + HTTPS certificate (:24443 + :24080 HTTP redirect)
+# - Registers & starts a systemd auto-start service with hourly SQLite backups
+# - Opens Private LAN UFW firewall ports (if UFW is active)
 #
 # Usage:
 #   bash install-pos-autostart.sh                 # HTTPS mode (default, recommended)
@@ -157,29 +160,56 @@ if [[ -n "${POS_NODE_BIN:-}" && -x "${POS_NODE_BIN}" ]]; then
   NODE_BIN="${POS_NODE_BIN}"
 elif command -v node >/dev/null 2>&1; then
   NODE_BIN="$(command -v node)"
+elif [[ -x /usr/bin/node ]]; then
+  NODE_BIN="/usr/bin/node"
 elif [[ "${SERVICE_USER}" != "root" ]]; then
   NODE_BIN="$(su - "${SERVICE_USER}" -c 'command -v node' 2>/dev/null || true)"
 fi
 
+NEED_NODE_INSTALL=0
 if [[ -z "${NODE_BIN}" || ! -x "${NODE_BIN}" ]]; then
-  echo "" >&2
-  echo "[ERROR] Node.js is not installed on this machine." >&2
-  echo "Please install Node.js 24 LTS first, for example:" >&2
-  echo "  curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -" >&2
-  echo "  sudo apt-get install -y nodejs" >&2
-  echo "" >&2
+  NEED_NODE_INSTALL=1
+else
+  NODE_MAJOR="$("${NODE_BIN}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if ! [[ "${NODE_MAJOR}" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 24 )); then
+    echo "[POS] Found Node.js $("${NODE_BIN}" -v 2>/dev/null || echo unknown) at ${NODE_BIN}, but Node.js 24+ is required."
+    NEED_NODE_INSTALL=1
+  fi
+fi
+
+if (( NEED_NODE_INSTALL == 1 )); then
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "[POS] Installing Node.js 24 LTS automatically via NodeSource..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -y
+    apt-get install -y ca-certificates curl gnupg
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+    apt-get install -y nodejs
+    hash -r
+    if [[ -x /usr/bin/node ]]; then
+      NODE_BIN="/usr/bin/node"
+    else
+      NODE_BIN="$(command -v node || true)"
+    fi
+    POS_NPM_BIN=""
+  else
+    echo "" >&2
+    echo "[ERROR] Node.js 24+ is required and automatic installation is only supported on apt-based systems (Ubuntu/Debian)." >&2
+    echo "Please install Node.js 24 LTS manually from https://nodejs.org and re-run this script." >&2
+    echo "" >&2
+    exit 1
+  fi
+fi
+
+if [[ -z "${NODE_BIN}" || ! -x "${NODE_BIN}" ]]; then
+  echo "[ERROR] Failed to locate Node.js after installation." >&2
   exit 1
 fi
 
 NODE_VERSION="$("${NODE_BIN}" -v)"
 NODE_MAJOR="$("${NODE_BIN}" -p 'process.versions.node.split(".")[0]')"
 if (( NODE_MAJOR < 24 )); then
-  echo "" >&2
   echo "[ERROR] Node.js 24+ is required (found ${NODE_VERSION} at ${NODE_BIN})." >&2
-  echo "Install Node.js 24 LTS:" >&2
-  echo "  curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -" >&2
-  echo "  sudo apt-get install -y nodejs" >&2
-  echo "" >&2
   exit 1
 fi
 
@@ -219,6 +249,11 @@ elif ! run_as_user "${NODE_BIN}" -e "import('@resvg/resvg-js').catch(() => proce
 fi
 
 if (( NEED_INSTALL == 1 )); then
+  if [[ "${SERVICE_USER}" != "root" && -d "${REPO_ROOT}/node_modules" ]]; then
+    if [[ "$(stat -c '%U' "${REPO_ROOT}/node_modules" 2>/dev/null || true)" == "root" ]]; then
+      chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${REPO_ROOT}/node_modules"
+    fi
+  fi
   echo "[POS] Installing dependencies..."
   if [[ -f "${REPO_ROOT}/package-lock.json" ]]; then
     run_as_user "${NPM_BIN}" ci
@@ -227,10 +262,13 @@ if (( NEED_INSTALL == 1 )); then
   fi
 fi
 
-if [[ ! -f "${REPO_ROOT}/packages/pos/dist/index.html" ]]; then
-  echo "[POS] Building POS web app..."
-  run_as_user "${NPM_BIN}" run build -w @pos/pos
+if [[ "${SERVICE_USER}" != "root" && -d "${REPO_ROOT}/packages/pos/dist" ]]; then
+  if [[ "$(stat -c '%U' "${REPO_ROOT}/packages/pos/dist" 2>/dev/null || true)" == "root" ]]; then
+    chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${REPO_ROOT}/packages/pos/dist"
+  fi
 fi
+echo "[POS] Building POS web app..."
+run_as_user "${NPM_BIN}" run build -w @pos/pos
 
 # Restrict permissions on SQLite DB, TLS private keys, and backups.
 DATA_DIR="${REPO_ROOT}/packages/hub/data"
